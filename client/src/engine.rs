@@ -11,9 +11,12 @@ use tokio::net::{lookup_host, UdpSocket};
 use tokio::sync::watch;
 use tun_rs::DeviceBuilder;
 
-// 1260 + 77 (LANcelot header) + 28 (IP/UDP) = 1365 bytes on the wire,
+// 1280 + 77 (LANcelot header) + 28 (IP/UDP) = 1385 bytes on the wire,
 // leaving headroom even if UDP traffic is encapsulated inside another VPN tunnel.
-const MTU: u16 = 1260;
+const MTU: u16 = 1280;
+/// Used if Windows rejects `MTU`; known to work in earlier releases.
+#[cfg(target_os = "windows")]
+const FALLBACK_MTU: u16 = 1340;
 const SERVER_TIMEOUT: Duration = Duration::from_secs(15);
 const REPROBE_TIMEOUT: Duration = Duration::from_secs(25);
 const NO_REPLY: &str = "Server is not responding";
@@ -107,21 +110,34 @@ pub async fn run(
         node: Node::new(room_hash, enc_key, server, id),
     };
 
-    let mut builder = DeviceBuilder::new().ipv4(virtual_ip(id), 16, None).mtu(MTU);
+    #[allow(unused_mut)]
+    let mut builder = DeviceBuilder::new().ipv4(virtual_ip(id), 16, None);
+    // On Windows the MTU is set separately below so that it can fall back.
+    #[cfg(not(target_os = "windows"))]
+    {
+        builder = builder.mtu(MTU);
+    }
     // On macOS, kernel TUN interfaces must be named `utunN`; omitting the name
     // lets the OS pick the next available unit automatically.
     #[cfg(not(target_os = "macos"))]
     {
         builder = builder.name("lancelot0");
     }
-    // Keep priority above other TUN adapters (e.g. Happ/sing-box) for 10.66.0.0/16.
-    #[cfg(target_os = "windows")]
-    {
-        builder = builder.metric(1);
-    }
     let dev = builder
         .build_async()
         .map_err(|e| format!("Failed to create network interface{TUN_HINT}: {e}"))?;
+    #[cfg(target_os = "windows")]
+    if let Err(e) = dev.set_mtu(MTU) {
+        eprintln!("Failed to set MTU {MTU}: {e}, trying {FALLBACK_MTU}");
+        dev.set_mtu(FALLBACK_MTU)
+            .map_err(|e| format!("Failed to set MTU {FALLBACK_MTU}: {e}"))?;
+    }
+    // Keep priority above other TUN adapters (e.g. Happ/sing-box) for 10.66.0.0/16.
+    // Best-effort: the VPN works without it.
+    #[cfg(target_os = "windows")]
+    if let Err(e) = dev.set_metric(1) {
+        eprintln!("Failed to set interface metric: {e}");
+    }
     println!(
         "Joined room '{}'! Virtual IP: {}",
         conn.room,
@@ -385,7 +401,7 @@ fn find_physical_uplink() -> Option<(u32, Ipv4Addr)> {
         IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_TABLE2,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
 
     // Collect default route metrics (0.0.0.0/0) keyed by InterfaceIndex.
     let mut default_metrics: HashMap<u32, u32> = HashMap::new();
