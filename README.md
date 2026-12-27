@@ -123,7 +123,7 @@ The first 37 bytes are authenticated as AAD, and `session + counter` form the 24
 
 1. The client derives `room_hash` and `enc_key` from the room name and password via `Argon2id`.
 2. It completes `PKT_CHALLENGE` → `PKT_JOIN`, receives a virtual IP and the peer list.
-3. It brings up the `lancelot0` TUN interface with MTU **1260** (≤ 1365 bytes on the wire — headroom for encapsulation inside other VPNs).
+3. It brings up the `lancelot0` TUN interface with MTU **1280** (≤ 1385 bytes on the wire — headroom for encapsulation inside other VPNs).
 4. Every 2 seconds it sends `PKT_HELLO` to peers. Once the direct path is confirmed in both directions, unicast goes P2P; otherwise it goes through the server.
 5. Broadcast and multicast always go through the server.
 6. On disconnect it sends `PKT_BYE` to the server and active P2P peers.
@@ -303,7 +303,7 @@ Building the GUI on Linux requires system libraries: `libxkbcommon`, `libwayland
 
 If another TUN VPN is running alongside (e.g., **Happ** in TUN mode), LANcelot tries to avoid conflicts:
 
-- **MTU 1260** — packets fit even inside another tunnel.
+- **MTU 1280** — packets fit even inside another tunnel.
 - **Interface metric `1`** on Windows — traffic to `10.66.0.0/16` goes to LANcelot.
 - **Physical adapter bypass** on Windows: the UDP socket is bound to the real Ethernet/Wi-Fi adapter via `IP_UNICAST_IF`, bypassing the other TUN; if unreachable, it automatically falls back to the system route.
 - **Auto re-probe** every 25 seconds when the server connection is lost.
