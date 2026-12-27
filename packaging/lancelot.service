@@ -1,0 +1,37 @@
+# @USER@ и @GROUP@ подставляет install-linux.sh: демоном управляет только этот
+# пользователь.
+[Unit]
+Description=LANcelot VPN client
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/lancelot-client --daemon
+User=@USER@
+Group=@GROUP@
+Restart=on-failure
+RestartSec=5
+
+RuntimeDirectory=lancelot
+RuntimeDirectoryMode=0700
+StateDirectory=lancelot
+StateDirectoryMode=0700
+
+# Вместо root — только право настраивать сеть
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

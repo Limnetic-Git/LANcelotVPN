@@ -1,0 +1,29 @@
+[Unit]
+Description=LANcelot VPN server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/lancelot-server 0.0.0.0:51820
+Restart=always
+RestartSec=5
+
+# Закреплённые IP хранятся в /var/lib/lancelot-server/leases.txt
+DynamicUser=yes
+StateDirectory=lancelot-server
+StateDirectoryMode=0700
+
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

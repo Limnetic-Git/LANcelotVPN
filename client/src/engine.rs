@@ -11,9 +11,11 @@ use tokio::net::{lookup_host, UdpSocket};
 use tokio::sync::watch;
 use tun_rs::DeviceBuilder;
 
-// 1340 + 77 (LANcelot header) + 28 (IP/UDP) = 1445 bytes on the wire
-const MTU: u16 = 1340;
+// 1260 + 77 (LANcelot header) + 28 (IP/UDP) = 1365 bytes on the wire,
+// leaving headroom even if UDP traffic is encapsulated inside another VPN tunnel.
+const MTU: u16 = 1260;
 const SERVER_TIMEOUT: Duration = Duration::from_secs(15);
+const REPROBE_TIMEOUT: Duration = Duration::from_secs(25);
 const NO_REPLY: &str = "Server is not responding";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -49,12 +51,12 @@ impl Status {
     }
 }
 
-struct ByeOnDrop<'a> {
-    sock: &'a UdpSocket,
+struct ByeOnDrop {
+    sock: UdpSocket,
     node: Node,
 }
 
-impl Drop for ByeOnDrop<'_> {
+impl Drop for ByeOnDrop {
     fn drop(&mut self) {
         for (addr, pkt) in self.node.bye_packets() {
             let _ = self.sock.try_send_to(&pkt, addr);
@@ -96,28 +98,26 @@ pub async fn run(
         }
     };
 
-    // Do not call sock.connect() so we can receive packets from both the VPS and peers directly
-    let sock = UdpSocket::bind("0.0.0.0:0")
-        .await
-        .map_err(|e| format!("Failed to open UDP socket: {e}"))?;
-
     println!("Contacting server {server}...");
     let mut reg = Registration::new(room_hash, token);
-    let id = join(&sock, server, &mut reg, preferred, status).await?;
+    let (sock, id) = open_and_join(server, &mut reg, preferred, status).await?;
     remember_id(id);
     let mut guard = ByeOnDrop {
-        sock: &sock,
+        sock,
         node: Node::new(room_hash, enc_key, server, id),
     };
 
-    let mut builder = DeviceBuilder::new()
-        .ipv4(virtual_ip(id), 16, None)
-        .mtu(MTU);
+    let mut builder = DeviceBuilder::new().ipv4(virtual_ip(id), 16, None).mtu(MTU);
     // On macOS, kernel TUN interfaces must be named `utunN`; omitting the name
     // lets the OS pick the next available unit automatically.
     #[cfg(not(target_os = "macos"))]
     {
         builder = builder.name("lancelot0");
+    }
+    // Keep priority above other TUN adapters (e.g. Happ/sing-box) for 10.66.0.0/16.
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.metric(1);
     }
     let dev = builder
         .build_async()
@@ -131,23 +131,41 @@ pub async fn run(
     let mut join_tick = tokio::time::interval(Duration::from_secs(5));
     let mut hello_tick = tokio::time::interval(Duration::from_secs(2));
     let mut last_reply = Instant::now();
+    let mut last_probe = Instant::now();
     let mut rx_buf = [0u8; 2048];
     let mut tx_buf = [0u8; 2048];
 
     loop {
         tokio::select! {
             _ = join_tick.tick() => {
-                let _ = sock.send_to(&reg.join_packet(guard.node.id), server).await;
+                if last_reply.elapsed() >= REPROBE_TIMEOUT && last_probe.elapsed() >= REPROBE_TIMEOUT {
+                    last_probe = Instant::now();
+                    if let Some((new_sock, new_id)) =
+                        reprobe_and_join(server, &mut reg, guard.node.id, status).await
+                    {
+                        guard.sock = new_sock;
+                        last_reply = Instant::now();
+                        if new_id != guard.node.id {
+                            dev.set_network_address(virtual_ip(new_id), 16, None)
+                                .map_err(|e| format!("Failed to change virtual IP: {e}"))?;
+                            guard.node.id = new_id;
+                            remember_id(new_id);
+                            println!("Server assigned a new virtual IP: {}", virtual_ip(new_id));
+                        }
+                    }
+                } else {
+                    let _ = guard.sock.send_to(&reg.join_packet(guard.node.id), server).await;
+                }
             }
 
             _ = hello_tick.tick() => {
                 for (addr, pkt) in guard.node.hellos() {
-                    let _ = sock.send_to(&pkt, addr).await;
+                    let _ = guard.sock.send_to(&pkt, addr).await;
                 }
                 publish(status, current_status(&guard.node, last_reply));
             }
 
-            res = sock.recv_from(&mut rx_buf) => {
+            res = guard.sock.recv_from(&mut rx_buf) => {
                 // Receive errors here are transient (e.g., ICMP unreachable on Windows)
                 let Ok((n, src)) = res else { continue };
 
@@ -158,7 +176,7 @@ pub async fn run(
                 match msg {
                     Some(ServerMsg::Challenge(cookie)) => {
                         reg.set_cookie(cookie);
-                        let _ = sock.send_to(&reg.join_packet(guard.node.id), server).await;
+                        let _ = guard.sock.send_to(&reg.join_packet(guard.node.id), server).await;
                     }
                     Some(ServerMsg::Joined(Some(id))) if id != guard.node.id => {
                         // The server lost our lease and our address was reassigned
@@ -172,7 +190,7 @@ pub async fn run(
                     Some(ServerMsg::Joined(_)) => {}
                     None => match guard.node.receive(&mut rx_buf[..n], src) {
                         Incoming::Reply(pkt) => {
-                            let _ = sock.send_to(&pkt, src).await;
+                            let _ = guard.sock.send_to(&pkt, src).await;
                         }
                         Incoming::Deliver(len) => {
                             let _ = dev.send(&rx_buf[HEADER_LEN..HEADER_LEN + len]).await;
@@ -186,7 +204,7 @@ pub async fn run(
                 let n = res.map_err(|e| format!("Network interface closed: {e}"))?;
                 let pkt = &mut tx_buf[..HEADER_LEN + n];
                 if let Some(addr) = guard.node.seal_ip(pkt) {
-                    let _ = sock.send_to(pkt, addr).await;
+                    let _ = guard.sock.send_to(pkt, addr).await;
                 }
             }
         }
@@ -229,31 +247,96 @@ fn current_status(node: &Node, last_reply: Instant) -> Status {
     }
 }
 
-async fn join(
+async fn open_and_join(
+    server: SocketAddr,
+    reg: &mut Registration,
+    preferred: u16,
+    status: &watch::Sender<Status>,
+) -> Result<(UdpSocket, u16), String> {
+    // On Windows, prefer binding to the physical Ethernet/Wi-Fi adapter so another
+    // TUN VPN (e.g. Happ) does not swallow our UDP packets. Fall back automatically
+    // to 0.0.0.0:0 if the server is only reachable through that VPN or blocked by WFP.
+    #[cfg(target_os = "windows")]
+    if let Ok(Some((if_index, local_ip))) = tokio::task::spawn_blocking(find_physical_uplink).await
+    {
+        if let Ok(sock) = bind_bypass_socket(if_index, local_ip).await {
+            if let Ok(Some(id)) = try_join(&sock, server, reg, preferred, status, 2).await {
+                println!("Using direct physical uplink ({local_ip}, if {if_index})");
+                return Ok((sock, id));
+            }
+            eprintln!("Direct physical uplink timed out, falling back to system route");
+        }
+    }
+
+    // Do not call sock.connect() so we can receive packets from both the VPS and peers directly
+    let sock = UdpSocket::bind("0.0.0.0:0")
+        .await
+        .map_err(|e| format!("Failed to open UDP socket: {e}"))?;
+    let id = loop {
+        if let Some(id) = try_join(&sock, server, reg, preferred, status, u32::MAX).await? {
+            break id;
+        }
+    };
+    Ok((sock, id))
+}
+
+async fn reprobe_and_join(
+    server: SocketAddr,
+    reg: &mut Registration,
+    preferred: u16,
+    status: &watch::Sender<Status>,
+) -> Option<(UdpSocket, u16)> {
+    #[cfg(target_os = "windows")]
+    if let Ok(Some((if_index, local_ip))) = tokio::task::spawn_blocking(find_physical_uplink).await
+    {
+        if let Ok(sock) = bind_bypass_socket(if_index, local_ip).await {
+            if let Ok(Some(id)) = try_join(&sock, server, reg, preferred, status, 1).await {
+                return Some((sock, id));
+            }
+        }
+    }
+
+    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    let id = try_join(&sock, server, reg, preferred, status, 1)
+        .await
+        .ok()??;
+    Some((sock, id))
+}
+
+async fn try_join(
     sock: &UdpSocket,
     server: SocketAddr,
     reg: &mut Registration,
     preferred: u16,
     status: &watch::Sender<Status>,
-) -> Result<u16, String> {
-    loop {
+    max_attempts: u32,
+) -> Result<Option<u16>, String> {
+    let mut attempts = 0u32;
+    while attempts < max_attempts {
         sock.send_to(&reg.join_packet(preferred), server)
             .await
             .map_err(|e| format!("Cannot reach server: {e}"))?;
         match tokio::time::timeout(Duration::from_secs(2), server_reply(sock, server, reg)).await {
-            Ok(ServerMsg::Joined(Some(id))) => return Ok(id),
+            Ok(ServerMsg::Joined(Some(id))) => return Ok(Some(id)),
             Ok(ServerMsg::Joined(None)) => {
                 publish(
                     status,
                     Status::connecting(Some("No free slots available".into())),
                 );
                 tokio::time::sleep(Duration::from_secs(2)).await;
+                attempts += 1;
             }
             Ok(ServerMsg::Challenge(cookie)) => reg.set_cookie(cookie),
             Ok(ServerMsg::Peers(_)) => {}
-            Err(_) => publish(status, Status::connecting(Some(NO_REPLY.into()))),
+            Err(_) => {
+                attempts += 1;
+                if max_attempts == u32::MAX {
+                    publish(status, Status::connecting(Some(NO_REPLY.into())));
+                }
+            }
         }
     }
+    Ok(None)
 }
 
 async fn server_reply(sock: &UdpSocket, server: SocketAddr, reg: &mut Registration) -> ServerMsg {
@@ -267,6 +350,167 @@ async fn server_reply(sock: &UdpSocket, server: SocketAddr, reg: &mut Registrati
             }
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+async fn bind_bypass_socket(if_index: u32, local_ip: Ipv4Addr) -> std::io::Result<UdpSocket> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        setsockopt, IPPROTO_IP, IP_UNICAST_IF, SOCKET_ERROR,
+    };
+
+    let sock = UdpSocket::bind(SocketAddr::from((local_ip, 0))).await?;
+    let opt = if_index.to_be_bytes();
+    let res = unsafe {
+        setsockopt(
+            sock.as_raw_socket() as _,
+            IPPROTO_IP,
+            IP_UNICAST_IF,
+            opt.as_ptr(),
+            opt.len() as i32,
+        )
+    };
+    if res == SOCKET_ERROR {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(sock)
+}
+
+#[cfg(target_os = "windows")]
+fn find_physical_uplink() -> Option<(u32, Ipv4Addr)> {
+    use std::collections::HashMap;
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetAdaptersAddresses, GetIpForwardTable2, GAA_FLAG_INCLUDE_GATEWAYS,
+        IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_TABLE2,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    // Collect default route metrics (0.0.0.0/0) keyed by InterfaceIndex.
+    let mut default_metrics: HashMap<u32, u32> = HashMap::new();
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    if unsafe { GetIpForwardTable2(AF_INET, &mut table) } == NO_ERROR && !table.is_null() {
+        let count = unsafe { (*table).NumEntries } as usize;
+        let rows = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), count) };
+        for row in rows {
+            if row.DestinationPrefix.PrefixLength == 0 {
+                default_metrics
+                    .entry(row.InterfaceIndex)
+                    .and_modify(|m| *m = (*m).min(row.Metric))
+                    .or_insert(row.Metric);
+            }
+        }
+        unsafe { FreeMibTable(table.cast()) };
+    }
+
+    let mut size: u32 = 16 * 1024;
+    let mut buf = vec![0u8; size as usize];
+    for _ in 0..3 {
+        let ret = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                GAA_FLAG_INCLUDE_GATEWAYS,
+                std::ptr::null(),
+                buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut size,
+            )
+        };
+        if ret == NO_ERROR {
+            break;
+        }
+        if ret != ERROR_BUFFER_OVERFLOW {
+            return None;
+        }
+        buf.resize(size as usize, 0);
+    }
+
+    let mut best: Option<(u32, u32, Ipv4Addr)> = None;
+    let mut ptr = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !ptr.is_null() {
+        let adapter = unsafe { &*ptr };
+        let if_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+        let is_physical =
+            adapter.IfType == IF_TYPE_ETHERNET_CSMACD || adapter.IfType == IF_TYPE_IEEE80211;
+        let has_gateway = !adapter.FirstGatewayAddress.is_null();
+
+        if adapter.OperStatus == IfOperStatusUp
+            && is_physical
+            && has_gateway
+            && !is_virtual_adapter(adapter.Description, adapter.FriendlyName)
+        {
+            let route_metric = default_metrics.get(&if_index).copied().unwrap_or(10_000);
+            if let Some(ip) = first_unicast_ipv4(adapter.FirstUnicastAddress) {
+                let score = route_metric.saturating_add(adapter.Ipv4Metric);
+                if best.is_none_or(|(best_score, _, _)| score < best_score) {
+                    best = Some((score, if_index, ip));
+                }
+            }
+        }
+        ptr = adapter.Next;
+    }
+
+    best.map(|(_, if_index, ip)| (if_index, ip))
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn wide_to_lower_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while *ptr.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)).to_lowercase()
+}
+
+#[cfg(target_os = "windows")]
+fn is_virtual_adapter(desc: *const u16, friendly: *const u16) -> bool {
+    let desc = unsafe { wide_to_lower_string(desc) };
+    let friendly = unsafe { wide_to_lower_string(friendly) };
+    const VIRTUAL_KEYWORDS: &[&str] = &[
+        "wintun",
+        "sing-tun",
+        "sing-box",
+        "happ",
+        "wireguard",
+        "tap-windows",
+        "openvpn",
+        "zerotier",
+        "radmin",
+        "hamachi",
+        "tailscale",
+        "hyper-v",
+        "vmware",
+        "virtualbox",
+        "loopback",
+        "lancelot",
+    ];
+    VIRTUAL_KEYWORDS
+        .iter()
+        .any(|kw| desc.contains(kw) || friendly.contains(kw))
+}
+
+#[cfg(target_os = "windows")]
+fn first_unicast_ipv4(
+    mut ptr: *mut windows_sys::Win32::NetworkManagement::IpHelper::IP_ADAPTER_UNICAST_ADDRESS_LH,
+) -> Option<Ipv4Addr> {
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    while !ptr.is_null() {
+        let addr = unsafe { &*ptr };
+        let sa = addr.Address.lpSockaddr;
+        if !sa.is_null() && unsafe { (*sa).sa_family } == AF_INET {
+            let sin = unsafe { &*sa.cast::<SOCKADDR_IN>() };
+            let ip = Ipv4Addr::from(unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes());
+            if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() {
+                return Some(ip);
+            }
+        }
+        ptr = addr.Next;
+    }
+    None
 }
 
 #[cfg(target_os = "windows")]
