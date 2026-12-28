@@ -7,7 +7,7 @@ mod single_instance;
 #[cfg(target_os = "windows")]
 mod tray;
 
-use backend::Backend;
+use backend::{Backend, Snapshot};
 use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Margin, RichText, Stroke, TextStyle,
 };
@@ -33,6 +33,7 @@ struct App {
     /// Fields have already been populated with saved settings
     loaded: bool,
     copied_until: Option<Instant>,
+    copied_cmd_until: Option<Instant>,
     #[cfg(target_os = "windows")]
     tray: tray::Tray,
     #[cfg(target_os = "windows")]
@@ -68,11 +69,7 @@ impl App {
                 field(ui, "Server", &mut self.server, DEFAULT_SERVER, false);
                 field(ui, "Room", &mut self.room, "room name", false);
                 let saved = reply.has_password && self.room.trim() == reply.room;
-                let hint = if saved {
-                    "saved"
-                } else {
-                    "enter password"
-                };
+                let hint = if saved { "saved" } else { "enter password" };
                 field(ui, "Password", &mut self.password, hint, true);
             });
             ui.add_space(6.0);
@@ -123,11 +120,7 @@ impl App {
                     ui.monospace(RichText::new(ip.to_string()).color(Color32::WHITE).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let copied = self.copied_until.is_some_and(|t| t > Instant::now());
-                        let text = if copied {
-                            "Copied"
-                        } else {
-                            "Copy"
-                        };
+                        let text = if copied { "Copied" } else { "Copy" };
                         if ui.small_button(text).clicked() {
                             ui.ctx().copy_text(ip.to_string());
                             self.copied_until =
@@ -261,7 +254,7 @@ impl eframe::App for App {
         use egui::ViewportCommand;
 
         let reply = match self.backend.latest() {
-            Some(Ok(reply)) => {
+            Snapshot::Ready(reply) => {
                 self.load_saved(&reply);
                 reply
             }
@@ -310,15 +303,70 @@ impl eframe::App for App {
         panel.show(ui, |ui| {
             draw_background_gradient(ui);
             match latest {
-                None => {
+                Snapshot::Loading => {
                     ui.centered_and_justified(|ui| ui.spinner());
                 }
-                Some(Err(e)) => {
+                Snapshot::SettingUp => {
                     card_frame().show(ui, |ui| {
-                        ui.colored_label(ui.visuals().error_fg_color, e);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Setting up LANcelot service...")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                        });
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Confirm the system password prompt if shown.")
+                                .color(TEXT_MUTED),
+                        );
                     });
                 }
-                Some(Ok(reply)) => {
+                Snapshot::Unavailable { message, command } => {
+                    card_frame().show(ui, |ui| {
+                        ui.colored_label(ui.visuals().error_fg_color, message);
+                        #[cfg(target_os = "linux")]
+                        if command.is_some() {
+                            ui.add_space(8.0);
+                            let btn = egui::Button::new(
+                                RichText::new("Install & Start Service")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(ACCENT)
+                            .corner_radius(CornerRadius::same(8));
+                            if ui
+                                .add_sized(egui::vec2(ui.available_width(), 34.0), btn)
+                                .clicked()
+                            {
+                                self.backend.setup();
+                            }
+                        }
+                        if let Some(cmd) = command {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("Or run in terminal:")
+                                    .size(12.5)
+                                    .color(TEXT_MUTED),
+                            );
+                            let mut cmd_view = cmd.as_str();
+                            ui.add(
+                                egui::TextEdit::singleline(&mut cmd_view)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(4.0);
+                            let copied = self.copied_cmd_until.is_some_and(|t| t > Instant::now());
+                            let text = if copied { "Copied" } else { "Copy command" };
+                            if ui.small_button(text).clicked() {
+                                ui.ctx().copy_text(cmd);
+                                self.copied_cmd_until =
+                                    Some(Instant::now() + std::time::Duration::from_secs(2));
+                            }
+                        }
+                    });
+                }
+                Snapshot::Ready(reply) => {
                     self.load_saved(&reply);
                     self.status_card(ui, &reply.status);
                     for error in [&reply.error, &reply.status.error].into_iter().flatten() {
@@ -336,6 +384,10 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    if std::env::var_os("LANCELOT_ASKPASS").is_some() {
+        return run_askpass();
+    }
+
     #[cfg(target_os = "windows")]
     let Some(single) = single_instance::SingleInstance::acquire() else {
         return Ok(());
@@ -368,6 +420,7 @@ fn main() -> eframe::Result {
                 password: String::new(),
                 loaded: false,
                 copied_until: None,
+                copied_cmd_until: None,
                 #[cfg(target_os = "windows")]
                 tray: tray::Tray::new(&cc.egui_ctx)?,
                 #[cfg(target_os = "windows")]
@@ -377,4 +430,78 @@ fn main() -> eframe::Result {
             }))
         }),
     )
+}
+
+/// Password dialog used by `sudo -A` when no Polkit agent is available.
+fn run_askpass() -> eframe::Result {
+    use std::io::Write;
+
+    struct Askpass {
+        password: String,
+        error: Option<String>,
+    }
+
+    impl eframe::App for Askpass {
+        fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.label(
+                    RichText::new("LANcelot needs administrator rights")
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Enter your password to install and start the service:")
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(6.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.password)
+                        .password(true)
+                        .hint_text("password")
+                        .desired_width(f32::INFINITY),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() || enter {
+                        if self.password.is_empty() {
+                            self.error = Some("Password cannot be empty".into());
+                        } else {
+                            println!("{}", self.password);
+                            let _ = std::io::stdout().flush();
+                            std::process::exit(0);
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        std::process::exit(1);
+                    }
+                });
+                if let Some(e) = &self.error {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+            });
+        }
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id("lancelot-askpass")
+            .with_inner_size([380.0, 180.0])
+            .with_resizable(false)
+            .with_always_on_top(),
+        ..Default::default()
+    };
+    let _ = eframe::run_native(
+        "LANcelot — Administrator password",
+        options,
+        Box::new(|cc| {
+            configure_style(&cc.egui_ctx);
+            Ok(Box::new(Askpass {
+                password: String::new(),
+                error: None,
+            }))
+        }),
+    );
+    std::process::exit(1);
 }

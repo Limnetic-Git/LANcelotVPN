@@ -13,11 +13,17 @@ case "${1:-}" in
     sudo rm -f "$UNIT" "$DESKTOP" /usr/local/bin/lancelot-client /usr/local/bin/lancelot-gui
     sudo systemctl daemon-reload
     echo "Удалено. Настройки и ключ устройства остались в /var/lib/lancelot"
+    echo "Для полной очистки (включая состояние и TUN): ./clean-linux.sh"
     exit 0
     ;;
+  --purge)
+    exec "$(dirname "${BASH_SOURCE[0]}")/clean-linux.sh"
+    ;;
   *)
-    echo "Использование: ./install-linux.sh [--uninstall]"
+    echo "Использование: ./install-linux.sh [--uninstall|--purge]"
     echo "Ставит демон LANcelot (systemd) и GUI для текущего пользователя."
+    echo "  --uninstall  удалить сервис и бинарники (состояние остаётся)"
+    echo "  --purge      полная очистка, включая состояние и TUN-интерфейс"
     [[ "$1" == "-h" || "$1" == "--help" ]] && exit 0
     exit 1
     ;;

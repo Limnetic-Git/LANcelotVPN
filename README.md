@@ -206,6 +206,10 @@ Running without systemd:
 
 ### Linux
 
+From a release archive — just run `lancelot-gui` (with `lancelot-client` in the same folder). On first launch it automatically asks for your password once (via `pkexec`, or a built-in password dialog if no Polkit agent is running), installs the `systemd` daemon (`lancelot.service`) with `CAP_NET_ADMIN` for your user, and starts it. After that, neither the GUI nor creating the VPN interface requires `sudo` again.
+
+Or install from source:
+
 ```bash
 ./install-linux.sh
 ```
@@ -214,7 +218,7 @@ The script builds the project, installs `lancelot-client` and `lancelot-gui` int
 
 - Launch the GUI: `lancelot-gui` or from the application menu.
 - Daemon log: `journalctl -u lancelot -f`.
-- Uninstall: `./install-linux.sh --uninstall`.
+- Uninstall: `./install-linux.sh --uninstall` (keeps state) or `./clean-linux.sh` (full cleanup: service, TUN interface, state, binaries).
 
 ### Windows
 
@@ -279,9 +283,10 @@ sudo target/release/lancelot-client --server 89.110.90.193:51820 --room myroom
 ## Building
 
 ```bash
-./build.sh            # release build (default)
+./build.sh            # release build for current host (default)
 ./build.sh debug      # debug build
 ./build.sh test       # tests + clippy
+./build.sh linux      # universal Linux x86_64 build in Docker (glibc 2.31+)
 ./build.sh windows    # cross-compile .exe in Docker (mingw)
 ./build.sh macos      # native build on macOS
 ```

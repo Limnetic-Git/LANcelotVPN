@@ -29,6 +29,18 @@ case "$MODE" in
     cargo build --workspace --release
     show_binaries release
     ;;
+  linux)
+    sudo docker run --rm -v "$PWD":/app -w /app -e OWNER="$(id -u):$(id -g)" rust:1-bullseye sh -c '
+      cargo build --workspace --release --locked --target-dir target/linux-universal
+      status=$?
+      chown -R "$OWNER" target
+      exit $status
+    '
+    echo "Done (glibc 2.31+, works on Ubuntu 20.04+, Debian 11+, Fedora, Arch, etc.):"
+    echo "  target/linux-universal/release/lancelot-server"
+    echo "  target/linux-universal/release/lancelot-client"
+    echo "  target/linux-universal/release/lancelot-gui"
+    ;;
   windows)
     sudo docker run --rm -v "$PWD":/app -w /app -e OWNER="$(id -u):$(id -g)" rust:latest sh -c '
       apt-get update && apt-get install -y gcc-mingw-w64-x86-64 &&
@@ -47,16 +59,17 @@ case "$MODE" in
     ;;
   -h|--help|help)
     cat <<'EOF'
-Usage: ./build.sh [release|debug|macos|windows|test]
-  release  Release build (default)
+Usage: ./build.sh [release|debug|linux|macos|windows|test]
+  release  Release build for current host (default)
   debug    Debug build
+  linux    Universal Linux x86_64 build in Docker (glibc 2.31+)
   macos    Native macOS release build (must run on macOS)
   windows  Cross-compile Windows .exe in Docker
   test     Run tests and clippy
 EOF
     ;;
   *)
-    echo "Unknown mode: $MODE (available: release, debug, macos, windows, test)" >&2
+    echo "Unknown mode: $MODE (available: release, debug, linux, macos, windows, test)" >&2
     exit 1
     ;;
 esac

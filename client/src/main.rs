@@ -12,7 +12,7 @@ struct Args {
     #[arg(short, long)]
     server: Option<String>,
     /// Room name
-    #[arg(short, long, required_unless_present = "daemon")]
+    #[arg(short, long, required_unless_present_any = ["daemon", "install_service"])]
     room: Option<String>,
     /// Room password. Prefer passing via environment variable:
     /// CLI arguments are visible to other users in the process list
@@ -21,15 +21,27 @@ struct Args {
         long,
         env = "LANCELOT_PASSWORD",
         hide_env_values = true,
-        required_unless_present = "daemon"
+        required_unless_present_any = ["daemon", "install_service"]
     )]
     password: Option<String>,
     /// Directory holding the device key pinned to the virtual IP
     #[arg(long)]
     state_dir: Option<PathBuf>,
     /// Run as a daemon controlled by the GUI (Unix)
-    #[arg(long, conflicts_with_all = ["server", "room"])]
+    #[arg(long, conflicts_with_all = ["server", "room", "install_service"])]
     daemon: bool,
+    /// Install systemd unit and binaries for the current user (Linux, requires root)
+    #[arg(long, conflicts_with_all = ["server", "room", "daemon"])]
+    install_service: bool,
+    /// Target user for --install-service
+    #[arg(long, requires = "install_service")]
+    user: Option<String>,
+    /// Target group for --install-service
+    #[arg(long, requires = "install_service")]
+    group: Option<String>,
+    /// Path to lancelot-gui binary for --install-service
+    #[arg(long, requires = "install_service")]
+    gui: Option<PathBuf>,
 }
 
 #[cfg(target_os = "windows")]
@@ -62,6 +74,18 @@ fn default_state_dir(daemon: bool) -> PathBuf {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+
+    if args.install_service {
+        #[cfg(target_os = "linux")]
+        return Ok(lancelot_client::daemon::install_service(
+            args.user.as_deref(),
+            args.group.as_deref(),
+            args.gui.as_deref(),
+        )?);
+        #[cfg(not(target_os = "linux"))]
+        return Err("--install-service is only supported on Linux".into());
+    }
+
     let state_dir = args
         .state_dir
         .unwrap_or_else(|| default_state_dir(args.daemon));
